@@ -346,6 +346,11 @@ async function handleTimesheetXlsxParse(request, env) {
   if (!isRoleAllowed(profile?.role)) {
     throw new ErrorResponse(403, "This import is available to employee, manager, and webadmin accounts only.");
   }
+  // The import spends OpenRouter credit, so accounts still waiting for a
+  // webadmin's approval cannot use it.
+  if (!profile?.approved_at) {
+    throw new ErrorResponse(403, "This account is waiting for approval.");
+  }
   if (!env.OPENROUTER_API_KEY) {
     throw new ErrorResponse(500, "OPENROUTER_API_KEY is not configured.");
   }
@@ -782,7 +787,7 @@ function resolvePublicWorkerBaseUrl(request, env) {
 
 async function getProfileForUser(userId, env) {
   const url = new URL(`${env.SUPABASE_URL}/rest/v1/profiles`);
-  url.searchParams.set("select", "id,role");
+  url.searchParams.set("select", "id,role,approved_at");
   url.searchParams.set("id", `eq.${userId}`);
 
   const response = await fetch(url.toString(), {

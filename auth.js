@@ -63,6 +63,22 @@
     return requiredFields.every((key) => String(profile[key] || "").trim().length > 0);
   }
 
+  // New accounts wait for a webadmin to approve them. The database enforces
+  // this; the redirect only keeps a waiting account away from pages that would
+  // show errors. Profiles loaded before the approval column existed count as approved.
+  function isAccountApproved(profile) {
+    if (!profile || !Object.prototype.hasOwnProperty.call(profile, "approved_at")) return true;
+    return Boolean(profile.approved_at);
+  }
+
+  function redirectIfAwaitingApproval(profile) {
+    if (isAccountApproved(profile)) return false;
+    if (!window.location.pathname.endsWith("pending-approval.html")) {
+      window.location.href = "./pending-approval.html";
+    }
+    return true;
+  }
+
   function renderAccessDenied(roleLabel = "manager") {
     document.body.innerHTML = `
       <div style="padding:32px;font-family:Source Sans 3,Aptos,Avenir Next,Segoe UI,sans-serif;color:#17233a;">
@@ -77,6 +93,7 @@
     const user = await requireLogin();
     if (!user) return null;
     const profile = await getCurrentProfile();
+    if (redirectIfAwaitingApproval(profile)) return null;
     if (profile && (profile.role === "manager" || profile.role === "webadmin")) {
       return user;
     }
@@ -88,6 +105,7 @@
     const user = await requireLogin();
     if (!user) return null;
     const profile = await getCurrentProfile();
+    if (redirectIfAwaitingApproval(profile)) return null;
     if (profile && profile.role === "webadmin") {
       return user;
     }
@@ -110,8 +128,8 @@
     const profile = await getCurrentProfile();
     const role = profile?.role || "employee";
     const shouldEnforce = enforceForRoles.includes(role);
-    if (!shouldEnforce) return true;
-    if (isProfileSetupComplete(profile)) return true;
+    if (!shouldEnforce) return !redirectIfAwaitingApproval(profile);
+    if (isProfileSetupComplete(profile)) return !redirectIfAwaitingApproval(profile);
 
     if (redirectToSetup) {
       window.location.href = getProfileSetupUrl();
@@ -131,6 +149,7 @@
   window.requireManager = requireManager;
   window.requireWebAdmin = requireWebAdmin;
   window.isProfileSetupComplete = isProfileSetupComplete;
+  window.isAccountApproved = isAccountApproved;
   window.requireProfileSetup = requireProfileSetup;
   window.logout = logout;
 })();

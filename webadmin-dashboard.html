@@ -94,6 +94,10 @@
     .member-sub { min-width: 0; color: var(--muted); font-size: .82rem; line-height: 1.35; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .role-pill { width: max-content; max-width: 100%; display: inline-flex; align-items: center; min-height: 24px; padding: 3px 9px; border-radius: 999px; border: 1px solid color-mix(in srgb, var(--line) 76%, white 24%); color: var(--ink-soft); background: color-mix(in srgb, var(--surface-muted) 68%, white 32%); font-size: .78rem; font-weight: 800; text-transform: capitalize; }
     .role-pill.role-webadmin { color: #5b21b6; background: #ede9fe; border-color: #ddd6fe; }
+    .role-pill.approval-pending { margin-top: 5px; color: #9a3412; background: #ffedd5; border-color: #fed7aa; text-transform: none; }
+    .member-actions { gap: 6px; flex-wrap: wrap; }
+    .member-actions .approve-button { min-height: 34px; padding: 7px 12px; border-radius: 9px; border: 0; background: var(--clay, #b4532a); color: #fff; font: inherit; font-size: .84rem; font-weight: 700; cursor: pointer; }
+    .member-actions .approve-button:disabled { opacity: .6; cursor: default; }
     .role-pill.role-manager { color: #166534; background: #dcfce7; border-color: #bbf7d0; }
     .member-joined, .member-contact { min-width: 0; color: var(--muted); font-size: .84rem; line-height: 1.35; overflow-wrap: anywhere; }
     .member-actions { min-width: 0; display: flex; justify-content: flex-end; }
@@ -474,8 +478,36 @@
       totalUsers.textContent = String(profiles.length);
       managerCount.textContent = String(profiles.filter((p) => p.role === "manager").length);
       webadminCount.textContent = String(profiles.filter((p) => p.role === "webadmin").length);
-      statusMessage.textContent = "";
+      const pendingCount = profiles.filter(isAwaitingApproval).length;
+      statusMessage.textContent = pendingCount
+        ? `${pendingCount} ${pendingCount === 1 ? "account is" : "accounts are"} waiting for your approval.`
+        : "";
       renderList();
+    }
+
+    // Accounts created after approval was introduced have approved_at = null
+    // until a webadmin approves them. Rows without the column count as approved.
+    function isAwaitingApproval(profile) {
+      return Object.prototype.hasOwnProperty.call(profile, "approved_at") && !profile.approved_at;
+    }
+
+    async function approveProfile(profile, button) {
+      const displayName = profile.full_name || profile.username || "this user";
+      if (!window.confirm(`Approve ${displayName}? They will be able to use the timesheet straight away.`)) return;
+      button.disabled = true;
+      button.textContent = "Approving...";
+      const { error } = await window.supabaseClient.rpc("set_profile_approval", {
+        target_profile_id: profile.id,
+        is_approved: true,
+      });
+      if (error) {
+        console.error("Failed to approve account:", error);
+        button.disabled = false;
+        button.textContent = "Approve";
+        statusMessage.textContent = `Could not approve ${displayName}: ${error.message || "unknown error"}`;
+        return;
+      }
+      await render();
     }
 
     function renderList() {
@@ -495,7 +527,7 @@
           profile.account_type,
         ].map((value) => String(value || "").toLowerCase()).join(" ");
         return haystack.includes(searchTerm);
-      });
+      }).sort((a, b) => Number(isAwaitingApproval(b)) - Number(isAwaitingApproval(a)));
 
       fileList.innerHTML = "";
 
@@ -522,15 +554,22 @@
               <div class="member-sub">${escapeHtml(profile.username || profile.id || "")}</div>
             </div>
           </div>
-          <div><span class="role-pill role-${escapeHtml(role)}">${escapeHtml(formatRoleLabel(role))}</span></div>
+          <div><span class="role-pill role-${escapeHtml(role)}">${escapeHtml(formatRoleLabel(role))}</span>${isAwaitingApproval(profile) ? '<br><span class="role-pill approval-pending">Pending</span>' : ""}</div>
           <div class="member-joined">${escapeHtml(formatJoinedDate(profile.created_at))}</div>
           <div class="member-contact">
             ${escapeHtml(profile.phone_number || "No phone")}<br>
             ${escapeHtml(profile.bank_name || "No bank")} · ${escapeHtml(profile.account_type || "-")}
           </div>
-          <div class="member-actions"><button class="edit-button" type="button" data-id="${escapeHtml(profile.id)}" aria-label="Edit ${escapeHtml(displayName)}">Edit</button></div>
+          <div class="member-actions">${isAwaitingApproval(profile) ? `<button class="approve-button" type="button" data-id="${escapeHtml(profile.id)}" aria-label="Approve ${escapeHtml(displayName)}">Approve</button>` : ""}<button class="edit-button" type="button" data-id="${escapeHtml(profile.id)}" aria-label="Edit ${escapeHtml(displayName)}">Edit</button></div>
         `;
         fileList.appendChild(item);
+      });
+
+      fileList.querySelectorAll(".approve-button").forEach((button) => {
+        button.addEventListener("click", () => {
+          const profile = profiles.find((item) => item.id === button.dataset.id);
+          if (profile) approveProfile(profile, button);
+        });
       });
 
       fileList.querySelectorAll(".edit-button").forEach((button) => {

@@ -1744,6 +1744,240 @@ to authenticated
 using (employee_id = auth.uid())
 with check (employee_id = auth.uid());
 
+-- -------------------------------------------------------------------
+-- 14) Account approval
+-- -------------------------------------------------------------------
+-- New accounts can sign up and complete their profile, but cannot read or
+-- write any timesheet, payroll or notice data until a webadmin approves them.
+-- Accounts that already had a profile when this was introduced keep access.
+do $$
+begin
+  if not exists (
+    select 1
+    from information_schema.columns
+    where table_schema = 'public'
+      and table_name = 'profiles'
+      and column_name = 'approved_at'
+  ) then
+    alter table public.profiles add column approved_at timestamptz;
+    update public.profiles set approved_at = now();
+  end if;
+end;
+$$;
+
+alter table public.profiles
+  add column if not exists approved_by uuid references public.profiles(id) on delete set null;
+
+comment on column public.profiles.approved_at is 'When a webadmin approved this account. Null means the account is waiting for approval and has no data access.';
+comment on column public.profiles.approved_by is 'Webadmin who approved the account. Null for accounts that predate approval.';
+
+-- Approval can only be changed by trusted database roles, which in practice
+-- means the security-definer RPC below. Anything a signed-in user sends for
+-- these columns is discarded.
+create or replace function public.protect_profile_approval()
+returns trigger
+language plpgsql
+set search_path = pg_catalog, public
+as $$
+begin
+  if current_user not in ('postgres', 'service_role', 'supabase_admin') then
+    if tg_op = 'INSERT' then
+      new.approved_at := null;
+      new.approved_by := null;
+    else
+      new.approved_at := old.approved_at;
+      new.approved_by := old.approved_by;
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+revoke all on function public.protect_profile_approval() from public;
+revoke all on function public.protect_profile_approval() from anon;
+revoke all on function public.protect_profile_approval() from authenticated;
+
+drop trigger if exists profiles_protect_approval on public.profiles;
+create trigger profiles_protect_approval
+before insert or update on public.profiles
+for each row execute function public.protect_profile_approval();
+
+create or replace function authz.is_approved()
+returns boolean
+language sql
+stable
+security definer
+set search_path = pg_catalog, public
+as $$
+  select exists (
+    select 1
+    from public.profiles as p
+    where p.id = auth.uid()
+      and p.approved_at is not null
+  )
+$$;
+
+revoke all on function authz.is_approved() from public;
+revoke all on function authz.is_approved() from anon;
+grant execute on function authz.is_approved() to authenticated;
+grant execute on function authz.is_approved() to service_role;
+
+-- Restrictive policies are ANDed with every existing policy, so an unapproved
+-- account is refused whatever else would have allowed the row.
+drop policy if exists "approved_accounts_only" on public.draft_timesheet_entries;
+create policy "approved_accounts_only"
+on public.draft_timesheet_entries
+as restrictive
+for all
+to authenticated
+using ((select authz.is_approved()))
+with check ((select authz.is_approved()));
+
+drop policy if exists "approved_accounts_only" on public.payroll_submissions;
+create policy "approved_accounts_only"
+on public.payroll_submissions
+as restrictive
+for all
+to authenticated
+using ((select authz.is_approved()))
+with check ((select authz.is_approved()));
+
+drop policy if exists "approved_accounts_only" on public.payroll_entries;
+create policy "approved_accounts_only"
+on public.payroll_entries
+as restrictive
+for all
+to authenticated
+using ((select authz.is_approved()))
+with check ((select authz.is_approved()));
+
+drop policy if exists "approved_accounts_only" on public.quick_add_templates;
+create policy "approved_accounts_only"
+on public.quick_add_templates
+as restrictive
+for all
+to authenticated
+using ((select authz.is_approved()))
+with check ((select authz.is_approved()));
+
+drop policy if exists "approved_accounts_only" on public.employee_notices;
+create policy "approved_accounts_only"
+on public.employee_notices
+as restrictive
+for all
+to authenticated
+using ((select authz.is_approved()))
+with check ((select authz.is_approved()));
+
+drop policy if exists "approved_accounts_only" on public.employee_notice_recipients;
+create policy "approved_accounts_only"
+on public.employee_notice_recipients
+as restrictive
+for all
+to authenticated
+using ((select authz.is_approved()))
+with check ((select authz.is_approved()));
+
+-- Submission RPCs are security definer and bypass RLS, so the owner of every
+-- new submission is checked here as well.
+create or replace function public.require_approved_submission_owner()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if not exists (
+    select 1
+    from public.profiles as p
+    where p.id = new.employee_id
+      and p.approved_at is not null
+  ) then
+    raise exception 'This account is waiting for approval.'
+      using errcode = '42501';
+  end if;
+  return new;
+end;
+$$;
+
+revoke all on function public.require_approved_submission_owner() from public;
+revoke all on function public.require_approved_submission_owner() from anon;
+revoke all on function public.require_approved_submission_owner() from authenticated;
+
+drop trigger if exists payroll_submissions_require_approved on public.payroll_submissions;
+create trigger payroll_submissions_require_approved
+before insert on public.payroll_submissions
+for each row execute function public.require_approved_submission_owner();
+
+-- Webadmin-only approval. Removing approval is also supported, except for
+-- webadmin accounts (including your own), so the directory cannot lock itself out.
+drop function if exists public.set_profile_approval(uuid, boolean);
+create or replace function public.set_profile_approval(
+  target_profile_id uuid,
+  is_approved boolean
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  target_role text;
+  current_approved_at timestamptz;
+  new_approved_at timestamptz;
+begin
+  if not authz.has_app_role(array['webadmin']) or not authz.is_approved() then
+    raise exception 'Only webadmins can approve accounts.'
+      using errcode = '42501';
+  end if;
+
+  if is_approved is null then
+    raise exception 'Approval must be true or false.'
+      using errcode = '22023';
+  end if;
+
+  select role, approved_at
+  into target_role, current_approved_at
+  from public.profiles
+  where id = target_profile_id
+  for update;
+
+  if not found then
+    raise exception 'Profile was not found.'
+      using errcode = 'P0002';
+  end if;
+
+  if not is_approved and (target_role = 'webadmin' or target_profile_id = auth.uid()) then
+    raise exception 'A webadmin account cannot have its approval removed. Change its role first.'
+      using errcode = '22023';
+  end if;
+
+  if is_approved then
+    new_approved_at := coalesce(current_approved_at, now());
+    update public.profiles
+    set approved_at = new_approved_at,
+        approved_by = case when current_approved_at is null then auth.uid() else approved_by end
+    where id = target_profile_id;
+  else
+    new_approved_at := null;
+    update public.profiles
+    set approved_at = null,
+        approved_by = null
+    where id = target_profile_id;
+  end if;
+
+  return jsonb_build_object(
+    'id', target_profile_id,
+    'approved_at', new_approved_at
+  );
+end;
+$$;
+
+revoke all on function public.set_profile_approval(uuid, boolean) from public;
+revoke all on function public.set_profile_approval(uuid, boolean) from anon;
+revoke all on function public.set_profile_approval(uuid, boolean) from authenticated;
+grant execute on function public.set_profile_approval(uuid, boolean) to authenticated;
+
 drop function if exists public.is_manager(uuid);
 drop function if exists public.current_user_has_role(text[]);
 drop function if exists public.has_app_role(uuid, text[]);
