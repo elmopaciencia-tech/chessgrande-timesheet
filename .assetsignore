@@ -1,5 +1,8 @@
-# Local and private artifacts must not be uploaded as static website assets.
+# Local, internal, and non-frontend files must not be uploaded as static website assets.
 .git/
+.gitignore
+.assetsignore
+.DS_Store
 node_modules/
 .env*
 .dev.vars*
@@ -8,8 +11,20 @@ node_modules/
 .playwright-mcp/
 .playwright-cli/
 .impeccable/
-output/playwright/
-supabase/.temp/
-supabase/migrations/
+output/
+supabase/
+supabase-schema.sql
+cloudflare-worker/
+mcp-worker/
+tests/
+pieces/
+assets/readme/
+colour.jpg
+*.md
+package.json
+package-lock.json
+pnpm-lock.yaml
+pnpm-workspace.yaml
+wrangler.jsonc
 manager-dashboard-live-initial.png
 Chess Grande Time Sheet March 2026.xlsx

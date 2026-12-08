@@ -11,8 +11,14 @@ node_modules
 .playwright-mcp/
 .playwright-cli/
 .impeccable/
-output/playwright/
+output/
 /manager-dashboard-live-initial.png
 /Chess Grande Time Sheet March 2026.xlsx
 supabase/.temp/
 supabase/migrations/
+
+# Internal docs and unused local assets (keep out of public repo)
+AGENTS.md
+PRODUCT.md
+mcp-worker/PLAN.md
+pieces/
